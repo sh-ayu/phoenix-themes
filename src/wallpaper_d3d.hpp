@@ -29,6 +29,7 @@ struct DeviceWallpaperState {
     ID3D11Buffer* cb = nullptr;
     ID3D11SamplerState* sampler = nullptr;
     ID3D11BlendState* blendOpaque = nullptr;
+    ID3D11BlendState* blendUnder = nullptr;  // wallpaper under what is already there
     ID3D11DepthStencilState* depthDisabled = nullptr;
     ID3D11RasterizerState* rastNoCull = nullptr;
     ID3D11RasterizerState* rastScissor = nullptr;
@@ -57,6 +58,7 @@ struct DeviceWallpaperState {
         if (cb) { cb->Release(); cb = nullptr; }
         if (sampler) { sampler->Release(); sampler = nullptr; }
         if (blendOpaque) { blendOpaque->Release(); blendOpaque = nullptr; }
+        if (blendUnder) { blendUnder->Release(); blendUnder = nullptr; }
         if (depthDisabled) { depthDisabled->Release(); depthDisabled = nullptr; }
         if (rastNoCull) { rastNoCull->Release(); rastNoCull = nullptr; }
         if (rastScissor) { rastScissor->Release(); rastScissor = nullptr; }
@@ -73,6 +75,10 @@ struct WallpaperCB {
     float bgG;
     float bgB;
     float opacity;
+    float liftR;  // added on top, where the wallpaper goes under GPUI's drawing
+    float liftG;
+    float liftB;
+    float liftPad;
 };
 
 using PFN_D3DCompile = HRESULT(WINAPI*)(
@@ -118,6 +124,7 @@ inline const CompiledWallpaperShaders& GetCompiledShaders() {
 cbuffer WallpaperCB : register(b0) {
     float4 texAndVp;   // xy = tex size, zw = viewport size
     float4 bgAndAlpha; // rgb = base bg color, a = wallpaper opacity
+    float4 lift;       // rgb added on top (the theme's window colour)
 };
 Texture2D g_tex : register(t0);
 SamplerState g_samp : register(s0);
@@ -148,7 +155,7 @@ float4 PSMain(VSOut inp) : SV_Target {
     }
     float4 sampleCol = g_tex.Sample(g_samp, uv);
     float3 blended = lerp(bgAndAlpha.rgb, sampleCol.rgb, saturate(bgAndAlpha.a));
-    return float4(blended, 1.0);
+    return float4(saturate(blended + lift.rgb), 1.0);
 }
 )";
 
@@ -208,6 +215,20 @@ inline bool EnsurePipeline(ID3D11Device* dev, DeviceWallpaperState& st, const Co
         bd.RenderTarget[0].BlendEnable = FALSE;
         bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         hr = dev->CreateBlendState(&bd, &st.blendOpaque);
+    }
+    if (SUCCEEDED(hr)) {
+        // Premultiplied "destination over": the wallpaper fills only what the
+        // target leaves see-through.
+        D3D11_BLEND_DESC bu{};
+        bu.RenderTarget[0].BlendEnable = TRUE;
+        bu.RenderTarget[0].SrcBlend = D3D11_BLEND_INV_DEST_ALPHA;
+        bu.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+        bu.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bu.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_INV_DEST_ALPHA;
+        bu.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        bu.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bu.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        hr = dev->CreateBlendState(&bu, &st.blendUnder);
     }
     if (SUCCEEDED(hr)) {
         D3D11_DEPTH_STENCIL_DESC dd{};
@@ -313,15 +334,51 @@ inline bool HasLoadedWallpaper() {
     return has;
 }
 
+// Diagnostics: the wallpaper's colour at a window point, mapped the way the
+// shader maps it (cover fit).
+inline bool SampleWallpaperRgb(float wx, float wy, float winW, float winH, uint8_t out[3]) {
+    if (winW < 1.0f || winH < 1.0f) return false;
+    AcquireSRWLockShared(&detail::g_wpLock);
+    const DecodedImage& img = detail::g_cpuImage;
+    const bool ok = img.version != 0 && img.width > 0 && img.height > 0 &&
+                    img.rgba.size() >= static_cast<size_t>(img.width) * img.height * 4;
+    if (ok) {
+        float u = wx / winW;
+        float v = wy / winH;
+        const float texAspect = static_cast<float>(img.width) / static_cast<float>(img.height);
+        const float vpAspect = winW / winH;
+        if (vpAspect > texAspect) {
+            v = (v - 0.5f) * (texAspect / vpAspect) + 0.5f;
+        } else {
+            u = (u - 0.5f) * (vpAspect / texAspect) + 0.5f;
+        }
+        u = u < 0.0f ? 0.0f : (u > 0.9999f ? 0.9999f : u);
+        v = v < 0.0f ? 0.0f : (v > 0.9999f ? 0.9999f : v);
+        const size_t px = static_cast<size_t>(u * static_cast<float>(img.width));
+        const size_t py = static_cast<size_t>(v * static_cast<float>(img.height));
+        const uint8_t* p = img.rgba.data() + (py * img.width + px) * 4;
+        out[0] = p[0];
+        out[1] = p[1];
+        out[2] = p[2];
+    }
+    ReleaseSRWLockShared(&detail::g_wpLock);
+    return ok;
+}
+
 // Draws the loaded wallpaper (CSS background-size: cover) onto the bound render target,
 // optionally clipped to dirty scissor rects (for ID3D11DeviceContext1::ClearView partial redraws),
 // saving and restoring all touched D3D11 pipeline state so GPUI rendering is unaffected.
+// `windowViewport`, when given, places the whole window in the target's pixels
+// (it may start at negative coordinates), so a piece of the window drawn into
+// part of a shared texture samples the wallpaper at its real window position.
 inline void RenderWallpaperToRtv(ID3D11DeviceContext* ctx,
                                  ID3D11RenderTargetView* rtv,
                                  const phoenix_theme::Theme& theme,
                                  float opacityOverride,
                                  const D3D11_RECT* scissorRects = nullptr,
-                                 UINT numScissorRects = 0) {
+                                 UINT numScissorRects = 0,
+                                 const D3D11_VIEWPORT* windowViewport = nullptr,
+                                 bool under = false) {
     if (!ctx || !rtv) return;
 
     // Inspect target texture dimensions & format (only draw onto full-window RGBA/BGRA backbuffers)
@@ -344,7 +401,7 @@ inline void RenderWallpaperToRtv(ID3D11DeviceContext* ctx,
     rtTex->Release();
     res->Release();
 
-    if (td.Width < 400 || td.Height < 300) return;
+    if (!windowViewport && (td.Width < 400 || td.Height < 300)) return;
 
     D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
     rtv->GetDesc(&rtvDesc);
@@ -416,7 +473,7 @@ inline void RenderWallpaperToRtv(ID3D11DeviceContext* ctx,
     ID3D11PixelShader* wpPs = st.ps;
     ID3D11Buffer* wpCb = st.cb;
     ID3D11SamplerState* wpSamp = st.sampler;
-    ID3D11BlendState* wpBlend = st.blendOpaque;
+    ID3D11BlendState* wpBlend = under ? st.blendUnder : st.blendOpaque;
     ID3D11DepthStencilState* wpDepth = st.depthDisabled;
     ID3D11RasterizerState* wpRast = st.rastNoCull;
     ID3D11RasterizerState* wpRastScissor = st.rastScissor;
@@ -489,12 +546,29 @@ inline void RenderWallpaperToRtv(ID3D11DeviceContext* ctx,
     WallpaperCB cbData{};
     cbData.texWidth = static_cast<float>(imgW);
     cbData.texHeight = static_cast<float>(imgH);
-    cbData.vpWidth = static_cast<float>(td.Width);
-    cbData.vpHeight = static_cast<float>(td.Height);
+    cbData.vpWidth = windowViewport ? windowViewport->Width : static_cast<float>(td.Width);
+    cbData.vpHeight = windowViewport ? windowViewport->Height : static_cast<float>(td.Height);
     cbData.bgR = bgR;
     cbData.bgG = bgG;
     cbData.bgB = bgB;
     cbData.opacity = phoenix_theme::Clamp01(opacityOverride);
+    // GPUI draws opaque quads without blending, so a window quad made
+    // see-through writes the theme's window colour with no coverage, and the
+    // wallpaper that goes under it adds to that colour. Where GPUI drew no such
+    // quad the wallpaper painted before drawing showed without it, a darker band.
+    // That paint carries the same colour; the one that goes under does not.
+    if (!under && theme.active && theme.bg_primary.set) {
+        float lr = 0.0f, lg = 0.0f, lb = 0.0f;
+        phoenix_theme::HslaToRgb(theme.bg_primary.color, lr, lg, lb);
+        if (isSrgbRt) {
+            lr = detail::SrgbToLinear(lr);
+            lg = detail::SrgbToLinear(lg);
+            lb = detail::SrgbToLinear(lb);
+        }
+        cbData.liftR = lr;
+        cbData.liftG = lg;
+        cbData.liftB = lb;
+    }
     ctx->UpdateSubresource(wpCb, 0, nullptr, &cbData, 0, 0);
 
     D3D11_VIEWPORT vp{};
@@ -502,6 +576,7 @@ inline void RenderWallpaperToRtv(ID3D11DeviceContext* ctx,
     vp.TopLeftY = 0.0f;
     vp.Width = static_cast<float>(td.Width);
     vp.Height = static_cast<float>(td.Height);
+    if (windowViewport) vp = *windowViewport;
     vp.MinDepth = 0.0f;
     vp.MaxDepth = 1.0f;
 

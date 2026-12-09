@@ -202,7 +202,7 @@ void EnsureCustomFontFileLoadedLocked(IDWriteFactory2* factory2, IUnknown* facto
 
     if (SUCCEEDED(hr) && collection && collection->GetFontFamilyCount() > 0) {
         IDWriteFontFamily* fam = nullptr;
-        if (SUCCEEDED(collection->GetFontFamily(0, &fam)) && fam) {
+        if (SUCCEEDED(static_cast<IDWriteFontCollection*>(collection)->GetFontFamily(0, &fam)) && fam) {
             IDWriteLocalizedStrings* names = nullptr;
             if (SUCCEEDED(fam->GetFamilyNames(&names)) && names) {
                 UINT32 idx = 0;
@@ -1016,12 +1016,16 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
                              phoenix_d3d::GetCreateDeviceOrigSlot())) {
             WriteLog("Patched IAT: d3d11.dll!D3D11CreateDevice (Phoenix Themes GPUI engine active)");
         }
-        PatchIatFunction(mainMod, "dxgi.dll", "CreateDXGIFactory1",
-                         phoenix_d3d::GetCreateDxgiFactory1HookPtr(),
-                         phoenix_d3d::GetCreateDxgiFactory1OrigSlot());
-        PatchIatFunction(mainMod, "dxgi.dll", "CreateDXGIFactory2",
-                         phoenix_d3d::GetCreateDxgiFactory2HookPtr(),
-                         phoenix_d3d::GetCreateDxgiFactory2OrigSlot());
+        WriteLog(PatchIatFunction(mainMod, "dxgi.dll", "CreateDXGIFactory1",
+                                  phoenix_d3d::GetCreateDxgiFactory1HookPtr(),
+                                  phoenix_d3d::GetCreateDxgiFactory1OrigSlot())
+                     ? "Patched IAT: dxgi.dll!CreateDXGIFactory1"
+                     : "IAT: dxgi.dll!CreateDXGIFactory1 not imported by Discord");
+        WriteLog(PatchIatFunction(mainMod, "dxgi.dll", "CreateDXGIFactory2",
+                                  phoenix_d3d::GetCreateDxgiFactory2HookPtr(),
+                                  phoenix_d3d::GetCreateDxgiFactory2OrigSlot())
+                     ? "Patched IAT: dxgi.dll!CreateDXGIFactory2"
+                     : "IAT: dxgi.dll!CreateDXGIFactory2 not imported by Discord");
 
         if (phoenix_themes::GetEnvVar(L"PHOENIX_THEMES_NO_WATCHER").empty()) {
             g_watcherThread = CreateThread(nullptr, 0, WindowWatcherProc, nullptr, 0, nullptr);

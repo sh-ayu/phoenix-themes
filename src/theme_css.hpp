@@ -520,7 +520,7 @@ inline void RemapQuadColor(const Theme& t, Hsla& c, bool isLargePanel = false,
         if (role == QuadRole::FullWindowRoot) {
             c.a = 0.0f;
         } else if (role == QuadRole::MainPane) {
-            c.a = (std::min)(c.a, Clamp01(t.panel_opacity * 0.25f));
+            c.a = 0.0f;  // the wallpaper paint carries this tint, so stacked panes cannot add up
         } else if (role == QuadRole::ServerRail || role == QuadRole::Sidebar || role == QuadRole::HeaderBar) {
             c.a = (std::min)(c.a, Clamp01(t.panel_opacity * 0.42f));
         } else if (isLargePanel && c.a >= 0.35f) {
