@@ -14,6 +14,7 @@
 #include <cwctype>
 
 #include "config.hpp"
+#include "phoenix_locate.hpp"
 
 namespace {
 
@@ -123,8 +124,7 @@ bool WriteShortcut(const std::wstring& lnkPath, const std::wstring& targetPath,
     return ok;
 }
 
-void UpdateShortcuts(const std::wstring& targetExe, const std::wstring& desc) {
-    std::wstring iconPath = phoenix_themes::GetLocalAppData() + L"\\DiscordPhoenix\\app\\Discord.exe";
+void UpdateShortcuts(const std::wstring& targetExe, const std::wstring& iconPath, const std::wstring& desc) {
     KNOWNFOLDERID folders[2] = {FOLDERID_Desktop, FOLDERID_Programs};
     for (const auto& fid : folders) {
         PWSTR dir = nullptr;
@@ -307,13 +307,14 @@ struct RunningProc { HANDLE handle; DWORD pid; };
 std::vector<RunningProc> FindRunning(const std::wstring& exePath) {
     std::vector<RunningProc> result;
     std::wstring want = ToLower(exePath);
+    std::wstring wantName = want.substr(want.find_last_of(L"\\/") + 1);
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return result;
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (_wcsicmp(pe.szExeFile, L"Discord.exe") == 0) {
+            if (_wcsicmp(pe.szExeFile, wantName.c_str()) == 0) {
                 HANDLE h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pe.th32ProcessID);
                 if (h) {
                     wchar_t buf[1024] = {};
@@ -366,7 +367,7 @@ bool QueueLoadDll(const PROCESS_INFORMATION& pi, const std::wstring& dllPath) {
     return true;
 }
 
-void InstallCoreAndAdapters() {
+void InstallCoreAndAdapters(const std::wstring& discordExe) {
     std::wstring exeDir = GetExeDir();
     std::wstring baseDir = phoenix_themes::GetBaseDir();
     std::wstring installedExe = baseDir + L"\\phoenix-themes.exe";
@@ -376,7 +377,7 @@ void InstallCoreAndAdapters() {
     if (_wcsicmp(GetExePath().c_str(), installedExe.c_str()) != 0) {
         SafeCopyFile(GetExePath(), installedExe);
         SafeCopyFile(exeDir + L"\\phoenix-themes.dll", installedDll);
-        UpdateShortcuts(installedExe, L"Discord Phoenix with Phoenix Themes");
+        UpdateShortcuts(installedExe, discordExe, L"Discord Phoenix with Phoenix Themes");
     }
 
     // Install thin Sunbird settings UI adapter
@@ -403,19 +404,28 @@ void InstallCoreAndAdapters() {
     }
 }
 
+bool LocateDiscordPhoenix(const phoenix_themes::Config& cfg, std::wstring& appDir, std::wstring& discordExe) {
+    return phoenix_themes::LocatePhoenix(phoenix_themes::GetLocalAppData(), cfg.discord_path, appDir, discordExe);
+}
+
 void Uninstall() {
-    std::wstring discordExe = phoenix_themes::GetLocalAppData() + L"\\DiscordPhoenix\\app\\Discord.exe";
-    auto open = FindRunning(discordExe);
-    bool running = !open.empty();
-    for (const auto& p : open) CloseHandle(p.handle);
-    if (running) {
-        Alert(L"Please completely quit Discord Phoenix before running --uninstall.", MB_ICONWARNING);
-        return;
+    std::wstring appDir, discordExe;
+    if (LocateDiscordPhoenix(phoenix_themes::LoadConfig(), appDir, discordExe)) {
+        auto open = FindRunning(discordExe);
+        bool running = !open.empty();
+        for (const auto& p : open) CloseHandle(p.handle);
+        if (running) {
+            Alert(L"Please completely quit Discord Phoenix before running --uninstall.", MB_ICONWARNING);
+            return;
+        }
     }
 
-    std::wstring origSunbird = phoenix_themes::GetSunbirdBinDir() + L"\\sunbird.exe";
+    // Sunbird's launcher now lives in %LOCALAPPDATA%\Sunbird; older ones sat beside phoenix.dll.
+    std::wstring local = phoenix_themes::GetLocalAppData();
+    std::wstring origSunbird = local.empty() ? std::wstring() : local + L"\\Sunbird\\sunbird.exe";
+    if (!FileExists(origSunbird)) origSunbird = phoenix_themes::GetSunbirdBinDir() + L"\\sunbird.exe";
     if (FileExists(origSunbird)) {
-        UpdateShortcuts(origSunbird, L"Discord with Sunbird");
+        UpdateShortcuts(origSunbird, discordExe.empty() ? origSunbird : discordExe, L"Discord with Sunbird");
     } else {
         RemoveShortcuts();
     }
@@ -461,18 +471,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
-    std::wstring local = phoenix_themes::GetLocalAppData();
-    std::wstring appDir = local + L"\\DiscordPhoenix\\app";
-    std::wstring discordExe = appDir + L"\\Discord.exe";
-    if (!FileExists(discordExe)) {
-        Alert(L"Discord Phoenix is not installed at:\n" + discordExe);
+    auto cfg = phoenix_themes::LoadConfig();
+    std::wstring appDir, discordExe;
+    if (!LocateDiscordPhoenix(cfg, appDir, discordExe)) {
+        Alert(L"Couldn't find Discord Phoenix.\n\n"
+              L"Looked in %LOCALAPPDATA%\\DiscordPhoenix and in Discord's phoenix-<version> folders.\n"
+              L"If yours is somewhere else, put its folder in \"discord_path\" in:\n" +
+              phoenix_themes::GetConfigPath());
         CoUninitialize();
         return 1;
     }
 
-    InstallCoreAndAdapters();
+    InstallCoreAndAdapters(discordExe);
 
-    auto cfg = phoenix_themes::LoadConfig();
     bool wantSunbird = cfg.use_sunbird && !noSunbird;
     if (noSunbird) {
         SetEnvironmentVariableW(L"PHOENIX_THEMES_NO_SUNBIRD", L"1");

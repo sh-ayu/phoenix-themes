@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "../src/config.hpp"
+#include "../src/phoenix_locate.hpp"
 #include "../src/theme_css.hpp"
 
 struct SimpleTextSource : public IDWriteTextAnalysisSource {
@@ -145,6 +146,123 @@ static bool TestBundledThemes(const std::wstring& dllPath) {
     FindClose(hFind);
     if (count < 8) {
         printf("FAIL: Expected at least 8 bundled themes, found %d\n", count);
+        return false;
+    }
+    return true;
+}
+
+static void RemoveTree(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            std::wstring name = fd.cFileName;
+            if (name == L"." || name == L"..") continue;
+            std::wstring path = dir + L"\\" + name;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) RemoveTree(path);
+            else DeleteFileW(path.c_str());
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+static void SetWriteTime(const std::wstring& path, ULONGLONG when) {
+    HANDLE f = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    FILETIME ft{static_cast<DWORD>(when & 0xFFFFFFFFull), static_cast<DWORD>(when >> 32)};
+    SetFileTime(f, nullptr, nullptr, &ft);
+    CloseHandle(f);
+}
+
+// Phoenix installs laid out like Sunbird's discovery test: the official
+// installer's app folder with a renamed executable, Discord's in-app
+// phoenix-<version> folders, an Electron Discord that shares the names, and a
+// half-downloaded build.
+static const char* CheckPhoenixDiscovery(const std::wstring& root) {
+    auto put = [&root](const std::wstring& rel, const std::string& text = std::string()) {
+        std::wstring path = root + L"\\" + rel;
+        phoenix_themes::EnsureDirRecursive(path.substr(0, path.find_last_of(L'\\')));
+        phoenix_themes::WriteTextFile(path, text);
+        return path;
+    };
+    const std::wstring official = put(L"DiscordPhoenix\\app\\DiscordDevelopment.exe");
+    const std::wstring officialMedia = put(L"DiscordPhoenix\\app\\discord_media.exe");
+    put(L"Discord\\Update.exe");
+    put(L"Discord\\Discord.exe");
+    put(L"Discord\\app-1.0.9200\\Discord.exe");
+    const std::wstring stable = put(L"Discord\\phoenix-2.0.100825\\Discord.exe");
+    put(L"Discord\\phoenix-2.0.100825\\discord_media.exe");
+    const std::wstring canary = put(L"DiscordCanary\\phoenix-2.0.101333\\DiscordCanary.exe");
+    put(L"DiscordCanary\\phoenix-2.0.101333\\discord-packaging.json",
+        "{\"channel\": \"canary\", \"runtime_executable\": \"DiscordCanary.exe\", \"version\": 1}");
+    put(L"DiscordCanary\\phoenix-2.0.101334.partial\\DiscordCanary.exe");
+    put(L"DiscordCanary\\phoenix-2.0.101334.partial\\discord_media.exe");
+    const std::wstring ptb = put(L"Programs\\DiscordPTB\\phoenix-2.0.101056\\DiscordPTB.exe");
+    // A packaging file may only name a file beside it.
+    put(L"Programs\\DiscordPTB\\phoenix-2.0.101056\\discord-packaging.json",
+        "{\"runtime_executable\": \"..\\\\..\\\\Discord\\\\Update.exe\"}");
+
+    auto installs = phoenix_themes::FindPhoenixInstalls(root);
+    auto found = [&installs](const std::wstring& exe) {
+        for (const auto& install : installs) {
+            if (_wcsicmp(install.exe.c_str(), exe.c_str()) == 0) return true;
+        }
+        return false;
+    };
+    if (installs.size() != 4 || _wcsicmp(installs[0].exe.c_str(), official.c_str()) != 0 ||
+        !found(stable) || !found(canary) || !found(ptb)) {
+        return "Phoenix discovery did not find exactly the official, stable, canary and PTB installs";
+    }
+
+    std::wstring appDir, exe;
+    if (!phoenix_themes::LocatePhoenix(root, L"", appDir, exe) || exe != official ||
+        appDir != root + L"\\DiscordPhoenix\\app") {
+        return "Phoenix discovery did not prefer the official install's renamed executable";
+    }
+    if (!phoenix_themes::LocatePhoenix(root, L" " + root + L"\\Discord\\phoenix-2.0.100825\\ ", appDir, exe) ||
+        exe != stable) {
+        return "discord_path naming a folder was not used";
+    }
+    if (!phoenix_themes::LocatePhoenix(root, ptb, appDir, exe) || exe != ptb) {
+        return "discord_path naming an executable was not used";
+    }
+    const std::wstring savedChoice = put(L"Sunbird\\discord.txt",
+                                         phoenix_themes::WideToUtf8(root + L"\\DiscordCanary\\phoenix-2.0.101333") + "\n");
+    if (!phoenix_themes::LocatePhoenix(root, L"", appDir, exe) || exe != canary) {
+        return "Sunbird's saved Discord was not used";
+    }
+    DeleteFileW(savedChoice.c_str());
+
+    // Without the official install, the most recently updated one wins.
+    DeleteFileW(officialMedia.c_str());
+    FILETIME nowFt{};
+    GetSystemTimeAsFileTime(&nowFt);
+    const ULONGLONG now = (static_cast<ULONGLONG>(nowFt.dwHighDateTime) << 32) | nowFt.dwLowDateTime;
+    const ULONGLONG hour = 36000000000ull;
+    SetWriteTime(stable, now - 2 * hour);
+    SetWriteTime(ptb, now - hour);
+    SetWriteTime(canary, now);
+    if (!phoenix_themes::LocatePhoenix(root, L"", appDir, exe) || exe != canary) {
+        return "Phoenix discovery did not pick the most recently updated install";
+    }
+    if (phoenix_themes::LocatePhoenix(root + L"\\missing", L"", appDir, exe)) {
+        return "Phoenix discovery found an install in an empty folder";
+    }
+    return nullptr;
+}
+
+static bool TestPhoenixDiscovery() {
+    wchar_t tempDir[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tempDir);
+    std::wstring root = std::wstring(tempDir) + L"phoenix-themes-locate-" + std::to_wstring(GetCurrentProcessId());
+    RemoveTree(root);
+    SetEnvironmentVariableW(L"SUNBIRD_DISCORD", nullptr);
+    const char* failure = CheckPhoenixDiscovery(root);
+    RemoveTree(root);
+    if (failure) {
+        printf("FAIL: %s\n", failure);
         return false;
     }
     return true;
@@ -287,6 +405,9 @@ int wmain(int argc, wchar_t** argv) {
             return 1;
         }
     }
+
+    // 1c. Discord Phoenix discovery: renamed executables and Discord's phoenix-<version> installs
+    if (!TestPhoenixDiscovery()) return 1;
 
     // 2. Loader-independent config & overrides layering verification
     std::wstring testCjkFont = FindInstalledCjkFont();
