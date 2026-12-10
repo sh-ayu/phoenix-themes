@@ -76,6 +76,14 @@ struct MonoLayout {
     bool reflected = false;
 };
 
+struct PolyLayout {
+    UINT stride = 96;
+    UINT offOpacity = 44;
+    UINT offBounds = 48;
+    UINT offTileSize = 32;  // tile.bounds.size: the image's size in its texture
+    bool reflected = false;
+};
+
 struct ShadowLayout {
     UINT stride = 0;
     UINT offBounds = 0;
@@ -91,6 +99,7 @@ enum class BufferKind : uint8_t {
     MonoSprites = 2,
     Shadows = 3,
     Constants = 4,  // small constant buffers (GPUI's batch parameters)
+    PolySprites = 5,  // images: avatars, emoji, a call view's background
 };
 
 struct ActiveMapKey {
@@ -231,12 +240,14 @@ inline volatile LONG g_loggedClearView = 0;
 // Protected by g_d3dLock
 inline QuadLayout g_quadLayout;
 inline MonoLayout g_monoLayout;
+inline PolyLayout g_polyLayout;
 inline ShadowLayout g_shadowLayout;
 
 inline std::unordered_map<ID3D11VertexShader*, BufferKind> g_vsKinds;
 inline std::unordered_map<ID3D11DeviceContext*, BufferKind> g_boundVsKind;
 inline std::unordered_map<ID3D11Resource*, UINT> g_monoBufferByteWidths;
 inline std::unordered_map<ID3D11Resource*, UINT> g_shadowBufferByteWidths;
+inline std::unordered_map<ID3D11Resource*, UINT> g_polyBufferByteWidths;
 inline std::unordered_map<ActiveMapKey, ActiveMap, ActiveMapKeyHash> g_activeMaps;
 
 inline phoenix_theme::Theme g_theme;
@@ -317,6 +328,13 @@ inline MonoLayout GetMonoLayoutSnapshot() {
     MonoLayout ml = g_monoLayout;
     ReleaseSRWLockShared(&g_d3dLock);
     return ml;
+}
+
+inline PolyLayout GetPolyLayoutSnapshot() {
+    AcquireSRWLockShared(&g_d3dLock);
+    PolyLayout pl = g_polyLayout;
+    ReleaseSRWLockShared(&g_d3dLock);
+    return pl;
 }
 
 inline ShadowLayout GetShadowLayoutSnapshot() {
@@ -551,6 +569,35 @@ inline BufferKind InspectVertexShader(const void* bytecode, SIZE_T bytecodeLen) 
                                     " bounds=" + std::to_string(sl.offBounds) +
                                     " color=" + std::to_string(sl.offColor));
                             }
+                        }
+                    }
+                }
+                break;
+            } else if (strcmp(bdesc.Name, "poly_sprites") == 0) {
+                detected = BufferKind::PolySprites;
+                auto* cb = refl->GetConstantBufferByName("poly_sprites");
+                if (cb) {
+                    auto* var = cb->GetVariableByIndex(0);
+                    D3D11_SHADER_VARIABLE_DESC vdesc{};
+                    if (var && SUCCEEDED(var->GetDesc(&vdesc)) && vdesc.Size >= 64) {
+                        PolyLayout pl = GetPolyLayoutSnapshot();
+                        pl.stride = vdesc.Size;
+                        UINT opacityOff = 0, boundsOff = 0, tileOff = 0, tileBoundsOff = 0;
+                        ID3D11ShaderReflectionType* tileType = nullptr;
+                        const bool found = FindMemberOffset(var->GetType(), "opacity", opacityOff) &&
+                                           FindMemberOffset(var->GetType(), "bounds", boundsOff) &&
+                                           FindMemberOffset(var->GetType(), "tile", tileOff, &tileType) &&
+                                           FindMemberOffset(tileType, "bounds", tileBoundsOff);
+                        const UINT tileSizeOff = tileOff + tileBoundsOff + 8;
+                        if (found && InBounds(pl.stride, opacityOff, 4) && InBounds(pl.stride, boundsOff, 16) &&
+                            InBounds(pl.stride, tileSizeOff, 8)) {
+                            pl.offOpacity = opacityOff;
+                            pl.offBounds = boundsOff;
+                            pl.offTileSize = tileSizeOff;
+                            pl.reflected = true;
+                            AcquireSRWLockExclusive(&g_d3dLock);
+                            g_polyLayout = pl;
+                            ReleaseSRWLockExclusive(&g_d3dLock);
                         }
                     }
                 }
@@ -1859,6 +1906,154 @@ inline void TraceQuadPoints(const uint8_t* data, UINT count, UINT liveCount, con
     }
 }
 
+// --- The channel list under the user panel ------------------------------------
+// The user panel at the bottom left is opaque to Discord, so a small repaint
+// around it (hovering your name or a button) leaves out what lies behind it,
+// the channel list's background too. A full repaint draws that background under
+// the panel's glass from where the list starts. The panel showed a seam where
+// the list begins and lighter boxes where it had been repainted. The list's
+// background, its border and the copies of it drawn first (above the panel,
+// beside it and below it) now end where the panel begins, the way the small
+// repaints draw them.
+inline volatile LONG g_loggedDockTrim = 0;
+inline void TrimSidebarUnderDock(uint8_t* data, UINT count, UINT liveCount, const QuadLayout& ql, float vpH) {
+    const UINT live = liveCount < count ? liveCount : count;
+    if (vpH < 300.0f || live == 0 || g_origQuads.size() < count || g_uploadRoles.size() < count) return;
+    // The panel: boxes Discord draws opaque in the bottom left corner, across the
+    // server list and the channel list, stacked up from the bottom. A box is drawn
+    // in pieces; its edges share the channel list's layer and come after the list.
+    float top = vpH, left = 0.0f, right = 0.0f;
+    uint32_t order = 0;
+    UINT first = 0;  // the panel's first piece in its layer
+    bool found = false;
+    for (int pass = 0; pass < 4; ++pass) {
+        bool grew = false;
+        for (UINT i = 0; i < live; ++i) {
+            const OrigQuad& o = g_origQuads[i];
+            if (o.tag != 0 || o.solid.a < 0.999f) continue;
+            const uint8_t* q = data + static_cast<size_t>(i) * ql.stride;
+            float b[4] = {};
+            memcpy(b, q + ql.offBounds, sizeof(b));
+            if (b[0] > 16.0f || b[2] < 150.0f || b[2] > 420.0f || b[3] < 30.0f || b[3] > 260.0f) continue;
+            const float bottom = b[1] + b[3];
+            const bool atBottom = bottom >= vpH - 16.0f && b[1] >= vpH * 0.5f;
+            const bool onTop = found && bottom >= top - 16.0f && bottom <= top + 16.0f;
+            if (!(atBottom || onTop) || b[1] >= top) continue;
+            uint32_t layer = 0;
+            memcpy(&layer, q + ql.offOrder, sizeof(layer));
+            top = b[1];
+            if (!found || layer > order) {
+                order = layer;
+                first = i;
+            } else if (layer == order && i < first) {
+                first = i;
+            }
+            left = found ? (std::min)(left, b[0]) : b[0];
+            right = found ? (std::max)(right, b[0] + b[2]) : b[0] + b[2];
+            found = true;
+            grew = true;
+        }
+        if (!grew) break;
+    }
+    if (!found) return;
+    auto trim = [&](uint8_t* q) {
+        float m[4] = {};
+        memcpy(m, q + ql.offContentMask, sizeof(m));
+        if (!(m[2] > 0.0f && m[3] > 0.0f) || m[1] + m[3] <= top) return false;
+        m[3] = (std::max)(0.0f, top - m[1]);
+        memcpy(q + ql.offContentMask, m, sizeof(m));
+        return true;
+    };
+    // The list behind the panel, from above it down under it: in a lower layer,
+    // or in the panel's own layer before it. Its copies (past the live quads) keep
+    // its layer and box with a smaller clip.
+    const uint8_t sidebar = static_cast<uint8_t>(phoenix_theme::QuadRole::Sidebar);
+    UINT trimmed = 0;
+    for (UINT i = 0; i < count; ++i) {
+        if (g_uploadRoles[i] != sidebar) continue;
+        uint8_t* q = data + static_cast<size_t>(i) * ql.stride;
+        float b[4] = {};
+        memcpy(b, q + ql.offBounds, sizeof(b));
+        uint32_t layer = 0;
+        memcpy(&layer, q + ql.offOrder, sizeof(layer));
+        const bool behind = layer < order || (layer == order && (i >= live || i < first));
+        if (!behind || b[0] > 120.0f || b[0] < left || b[0] + b[2] > right + 12.0f || b[1] >= top ||
+            b[1] + b[3] <= top + 1.0f || !trim(q)) {
+            continue;
+        }
+        ++trimmed;
+    }
+    if (trimmed > 0 && InterlockedCompareExchange(&g_loggedDockTrim, 1, 0) == 0) {
+        Log("User panel found at y=" + std::to_string(static_cast<int>(top)) +
+            ": the channel list's glass now ends there in every repaint");
+    }
+}
+
+// --- Images over the whole page -----------------------------------------------
+// A voice channel's call view draws its background as one image over the page,
+// black at the top and blue lower down, where every other page shows the
+// wallpaper. It runs from the page's left edge from top to bottom of the window,
+// up to the window's edge or a panel docked at the right. Pictures (attachments,
+// the media viewer, avatars, a profile's panel image) never fill a page like
+// that, and a page background stretched from a small texture is caught too.
+// Such images are hidden, so the wallpaper shows there like on the other pages.
+struct SeenLargeImage {
+    int x, y, w, h;
+};
+inline std::vector<SeenLargeImage> g_loggedLargeImages;  // guarded by g_d3dLock
+
+inline void HidePageBackgroundImages(uint8_t* data, UINT byteSize) {
+    const PolyLayout pl = GetPolyLayoutSnapshot();
+    if (!pl.reflected || pl.stride < 64 || !InBounds(pl.stride, pl.offOpacity, 4) || !InBounds(pl.stride, pl.offBounds, 16) ||
+        !InBounds(pl.stride, pl.offTileSize, 8)) {
+        return;
+    }
+    AcquireSRWLockShared(&g_d3dLock);
+    const float vpW = static_cast<float>(g_viewportW), vpH = static_cast<float>(g_viewportH);
+    ReleaseSRWLockShared(&g_d3dLock);
+    if (vpW < 400.0f || vpH < 300.0f) return;
+    const UINT count = byteSize / pl.stride;
+    for (UINT i = 0; i < count; ++i) {
+        uint8_t* sprite = data + static_cast<size_t>(i) * pl.stride;
+        float b[4] = {};
+        memcpy(b, sprite + pl.offBounds, sizeof(b));
+        if (!(b[2] > 0.0f && b[3] > 0.0f) || b[2] * b[3] < vpW * vpH * 0.5f) continue;
+        float opacity = 0.0f;
+        memcpy(&opacity, sprite + pl.offOpacity, sizeof(opacity));
+        if (!(opacity > 0.0f)) continue;
+        int32_t tile[2] = {};
+        memcpy(tile, sprite + pl.offTileSize, sizeof(tile));
+        const float tw = static_cast<float>(tile[0]), th = static_cast<float>(tile[1]);
+        const bool stretched = tile[0] > 0 && tile[1] > 0 && (b[2] >= 2.0f * tw || b[3] >= 2.0f * th);
+        // from the page's left edge, top to bottom, up to the window's edge or a panel docked at the right
+        const bool fillsPage = b[0] >= 160.0f && b[0] <= 420.0f && b[2] >= vpW * 0.45f && b[1] <= 64.0f &&
+                               b[1] + b[3] >= vpH - 24.0f;
+        const bool hide = stretched || fillsPage;
+        if (hide) {
+            const float none = 0.0f;
+            memcpy(sprite + pl.offOpacity, &none, sizeof(none));
+        }
+        // once per place, so a page that keeps its image can be found in the log
+        const SeenLargeImage seen{static_cast<int>(b[0]), static_cast<int>(b[1]), static_cast<int>(b[2]), static_cast<int>(b[3])};
+        bool fresh = false;
+        AcquireSRWLockExclusive(&g_d3dLock);
+        if (g_loggedLargeImages.size() < 16 &&
+            std::none_of(g_loggedLargeImages.begin(), g_loggedLargeImages.end(), [&seen](const SeenLargeImage& e) {
+                return e.x == seen.x && e.y == seen.y && e.w == seen.w && e.h == seen.h;
+            })) {
+            g_loggedLargeImages.push_back(seen);
+            fresh = true;
+        }
+        ReleaseSRWLockExclusive(&g_d3dLock);
+        if (fresh) {
+            char buf[200] = {};
+            snprintf(buf, sizeof(buf), "Large image at %d,%d %dx%d from a %dx%d texture: %s", seen.x, seen.y, seen.w, seen.h,
+                     tile[0], tile[1], hide ? "hidden, the wallpaper shows instead" : "kept");
+            Log(buf);
+        }
+    }
+}
+
 inline void TransformBufferData(BufferKind kind, uint8_t* data, UINT byteSize,
                                 const phoenix_theme::Theme& theme, bool hasWallpaper) {
     if ((!theme.active && !hasWallpaper) || !data || byteSize == 0) return;
@@ -2239,6 +2434,7 @@ inline void TransformBufferData(BufferKind kind, uint8_t* data, UINT byteSize,
             }
         }
         if (hasWallpaper && ql.hasOrder && vpW >= 400.0f) ClearSeeThroughCopies(data, count, liveCount, ql, vpW, theme, tracing);
+        if (hasWallpaper && ql.hasOrder && hasContentMask && vpW >= 400.0f) TrimSidebarUnderDock(data, count, liveCount, ql, vpH);
         if (hasWallpaper) NoteTraceCover(data, count, ql, hasContentMask, vpW);
         if (tracing) TraceQuadPoints(data, count, liveCount, ql, batchSeq, hasContentMask);
         if (wantLog && touched > 0 && InterlockedDecrement(&g_diagQuadLogs) >= 0) {
@@ -2321,6 +2517,8 @@ inline void TransformBufferData(BufferKind kind, uint8_t* data, UINT byteSize,
                 memcpy(m + ml.offColor, &col, sizeof(col));
             }
         }
+    } else if (kind == BufferKind::PolySprites && hasWallpaper) {
+        HidePageBackgroundImages(data, byteSize);
     }
 }
 
@@ -2380,6 +2578,19 @@ inline bool ClassifyBufferLive(ID3D11Resource* res, BufferKind& outKind, UINT& o
         ReleaseSRWLockShared(&g_d3dLock);
         if (isShadow) {
             outKind = BufferKind::Shadows;
+            outByteWidth = d.ByteWidth;
+            return true;
+        }
+    }
+
+    const PolyLayout pl = GetPolyLayoutSnapshot();
+    if (pl.reflected && d.StructureByteStride == pl.stride) {
+        AcquireSRWLockShared(&g_d3dLock);
+        auto it = g_polyBufferByteWidths.find(res);
+        const bool isPoly = (it != g_polyBufferByteWidths.end() && it->second == d.ByteWidth);
+        ReleaseSRWLockShared(&g_d3dLock);
+        if (isPoly) {
+            outKind = BufferKind::PolySprites;
             outByteWidth = d.ByteWidth;
             return true;
         }
@@ -2640,6 +2851,26 @@ inline void HandleVSSetSRVsCommon(
 
             if (bound == BufferKind::Shadows) {
                 RegisterShadowBuffer(srv);
+            }
+            if (bound == BufferKind::PolySprites) {
+                const PolyLayout pl = GetPolyLayoutSnapshot();
+                ID3D11Resource* res = nullptr;
+                srv->GetResource(&res);
+                if (res) {
+                    ID3D11Buffer* buf = nullptr;
+                    if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Buffer), reinterpret_cast<void**>(&buf))) && buf) {
+                        D3D11_BUFFER_DESC d{};
+                        buf->GetDesc(&d);
+                        buf->Release();
+                        if (pl.reflected && (d.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) &&
+                            d.StructureByteStride == pl.stride) {
+                            AcquireSRWLockExclusive(&g_d3dLock);
+                            g_polyBufferByteWidths[res] = d.ByteWidth;
+                            ReleaseSRWLockExclusive(&g_d3dLock);
+                        }
+                    }
+                    res->Release();
+                }
             }
             if (bound == BufferKind::MonoSprites) {
                 const MonoLayout ml = GetMonoLayoutSnapshot();
@@ -4613,6 +4844,7 @@ inline HRESULT STDMETHODCALLTYPE Hooked_CreateBuffer(
     if (SUCCEEDED(hr) && desc && ppBuffer && *ppBuffer) {
         AcquireSRWLockExclusive(&g_d3dLock);
         g_monoBufferByteWidths.erase(*ppBuffer);
+        g_polyBufferByteWidths.erase(*ppBuffer);
         g_cbContents.erase(*ppBuffer);
         g_batchCbsDirect.erase(*ppBuffer);
         ReleaseSRWLockExclusive(&g_d3dLock);
