@@ -1,6 +1,7 @@
 #pragma once
 
 #define WIN32_LEAN_AND_MEAN
+#include <cstdint>
 #include <windows.h>
 #include <cmath>
 #include <cstdio>
