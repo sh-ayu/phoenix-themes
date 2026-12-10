@@ -1,6 +1,7 @@
 #pragma once
 
 #define WIN32_LEAN_AND_MEAN
+#include <cstdint>
 #include <windows.h>
 #include <cmath>
 #include <cstdio>
@@ -39,6 +40,7 @@ struct Config {
     bool keep_on_relaunch = true;
     bool use_sunbird = true;
     bool auto_update_sunbird = true;
+    std::wstring discord_path = L"";        // Discord Phoenix's executable or folder; "" finds it
 
     // One-shot UI button trigger ("<action>:<timestamp>")
     std::wstring action = L"";
@@ -490,6 +492,7 @@ inline void ParseConfigJsonInto(const std::string& json, Config& cfg) {
     ExtractJsonBool(json, "keep_on_relaunch", cfg.keep_on_relaunch);
     ExtractJsonBool(json, "use_sunbird", cfg.use_sunbird);
     ExtractJsonBool(json, "auto_update_sunbird", cfg.auto_update_sunbird);
+    if (ExtractJsonString(json, "discord_path", tmp)) cfg.discord_path = Utf8ToWide(tmp);
     if (ExtractJsonString(json, "action", tmp)) cfg.action = Utf8ToWide(tmp);
 }
 
@@ -561,7 +564,8 @@ inline bool SaveConfig(const Config& cfg, const std::wstring& path = GetConfigPa
     json += std::string("  \"always_on_top\": ") + (cfg.always_on_top ? "true" : "false") + ",\n";
     json += std::string("  \"keep_on_relaunch\": ") + (cfg.keep_on_relaunch ? "true" : "false") + ",\n";
     json += std::string("  \"use_sunbird\": ") + (cfg.use_sunbird ? "true" : "false") + ",\n";
-    json += std::string("  \"auto_update_sunbird\": ") + (cfg.auto_update_sunbird ? "true" : "false") + "\n";
+    json += std::string("  \"auto_update_sunbird\": ") + (cfg.auto_update_sunbird ? "true" : "false") + ",\n";
+    json += "  \"discord_path\": \"" + JsonEscape(WideToUtf8(cfg.discord_path)) + "\"\n";
     json += "}\n";
     return WriteTextFile(path, json);
 }
