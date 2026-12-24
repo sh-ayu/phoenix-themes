@@ -98,7 +98,12 @@ if ($Install) {
 
     # Update Desktop & Start Menu Sunbird shortcuts to launch via phoenix-themes.exe
     $w = New-Object -ComObject WScript.Shell
-    $iconPath = (Join-Path $env:LOCALAPPDATA 'DiscordPhoenix\app\Discord.exe') + ',0'
+    # Phoenix renamed Discord.exe in newer packages; use whichever client is there.
+    $phoenixApp = Join-Path $env:LOCALAPPDATA 'DiscordPhoenix\app'
+    $client = @('Discord.exe', 'DiscordDevelopment.exe', 'DiscordCanary.exe', 'DiscordPTB.exe') |
+        ForEach-Object { Join-Path $phoenixApp $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $client) { $client = Join-Path $baseDir 'phoenix-themes.exe' }
+    $iconPath = "$client,0"
     foreach ($dir in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) {
         $lnk = Join-Path $dir 'Sunbird.lnk'
         $s = $w.CreateShortcut($lnk)

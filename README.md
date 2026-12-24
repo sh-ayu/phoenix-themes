@@ -80,6 +80,10 @@ Vencord/BetterDiscord-style variable aliases (`--background-primary`, `--backgro
    - By default (`use_sunbird: true`, `auto_update_sunbird: true`), the launcher also fetches/updates the Sunbird runtime (`phoenix.dll`) from `https://assets.sunbird.tools` so you get an in-Discord Settings panel automatically.
 4. Customize inside **Discord → User Settings → Sunbird → Plugins → `phoenix-themes`**.
 
+### Finding Discord Phoenix
+
+The launcher finds Phoenix the way Sunbird does: the official install in `%LOCALAPPDATA%\DiscordPhoenix\app`, whatever its executable is called (`Discord.exe`, `DiscordDevelopment.exe`, `DiscordCanary.exe`, `DiscordPTB.exe`, or the name in `discord-packaging.json`), else Discord's own `phoenix-<version>` installs such as `%LOCALAPPDATA%\Discord\phoenix-2.0.100825`, picking the most recently updated. Sunbird's saved choice (`%LOCALAPPDATA%\Sunbird\discord.txt`) and `SUNBIRD_DISCORD` are followed too. To pick one yourself, set its folder or executable as `"discord_path"` in `%APPDATA%\phoenix-themes\config.json`.
+
 ### Standalone Mode (without Sunbird)
 
 To run Phoenix Themes completely standalone without downloading or injecting Sunbird, pass `--no-sunbird` or set `"use_sunbird": false` in `%APPDATA%\phoenix-themes\config.json`:
