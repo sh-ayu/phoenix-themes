@@ -993,7 +993,11 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         g_selfDllPath = GetModulePathDynamic(hinst);
         g_selfExePath = GetModulePathDynamic(nullptr);
 
-        g_cfg = phoenix_themes::LoadConfig();
+g_cfg = phoenix_themes::LoadConfig();
+        WriteLog("Loaded in exe=" + phoenix_themes::WideToUtf8(g_selfExePath) +
+                 " font_enabled=" + (g_cfg.font_enabled ? "1" : "0") +
+                 " mode=" + phoenix_themes::WideToUtf8(g_cfg.font_mode) +
+                 " cjk=" + phoenix_themes::WideToUtf8(g_cfg.cjk_font));
         HMODULE mainMod = GetModuleHandleW(nullptr);
 
         if (g_cfg.font_enabled) {
@@ -1001,6 +1005,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
                                  reinterpret_cast<void*>(&Hooked_DWriteCreateFactory),
                                  reinterpret_cast<void**>(&g_origDWriteCreateFactory))) {
                 WriteLog("Patched IAT: dwrite.dll!DWriteCreateFactory");
+            } else {
+                WriteLog("FAILED IAT: dwrite.dll!DWriteCreateFactory");
             }
         }
 
@@ -1015,6 +1021,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
                              phoenix_d3d::GetCreateDeviceHookPtr(),
                              phoenix_d3d::GetCreateDeviceOrigSlot())) {
             WriteLog("Patched IAT: d3d11.dll!D3D11CreateDevice (Phoenix Themes GPUI engine active)");
+        } else {
+            WriteLog("FAILED IAT: d3d11.dll!D3D11CreateDevice");
         }
         PatchIatFunction(mainMod, "dxgi.dll", "CreateDXGIFactory1",
                          phoenix_d3d::GetCreateDxgiFactory1HookPtr(),

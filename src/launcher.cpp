@@ -19,8 +19,8 @@
 namespace {
 
 constexpr wchar_t kSunbirdHost[] = L"assets.sunbird.tools";
-constexpr wchar_t kVersionPath[] = L"/version.json";
-constexpr wchar_t kDllPath[] = L"/plugins/phoenix-windows-x86_64.dll";
+constexpr wchar_t kVersionPath[] = L"/prerelease/version.json";
+constexpr wchar_t kDllPath[] = L"//prerelease/plugins/phoenix-windows-x86_64.dll";
 
 void Alert(const std::wstring& msg, UINT icon = MB_ICONERROR) {
     MessageBoxW(nullptr, msg.c_str(), L"Phoenix Themes", MB_OK | icon);
