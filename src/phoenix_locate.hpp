@@ -142,6 +142,37 @@ inline bool UseNamedPhoenix(std::wstring path, std::wstring& appDir, std::wstrin
         exe = path;
         return true;
     }
+
+    // Prefer the newest versioned phoenix-<version> folder inside a Discord root
+    // (avoid returning the root launcher stub Discord.exe from Sunbird's discord.txt).
+    std::wstring bestApp, bestExe;
+    ULONGLONG newest = 0;
+    WIN32_FIND_DATAW sub{};
+    HANDLE versions = FindFirstFileW((path + L"\\phoenix-*").c_str(), &sub);
+    if (versions != INVALID_HANDLE_VALUE) {
+        do {
+            if ((sub.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                _wcsnicmp(sub.cFileName, L"phoenix-", 8) == 0 && IsDottedVersion(sub.cFileName + 8)) {
+                std::wstring verDir = path + L"\\" + sub.cFileName;
+                std::wstring client = ClientExeIn(verDir);
+                if (!client.empty()) {
+                    ULONGLONG written = GetFileWriteTime(client);
+                    if (bestExe.empty() || written >= newest) {
+                        newest = written;
+                        bestApp = verDir;
+                        bestExe = client;
+                    }
+                }
+            }
+        } while (FindNextFileW(versions, &sub));
+        FindClose(versions);
+    }
+    if (!bestExe.empty()) {
+        appDir = bestApp;
+        exe = bestExe;
+        return true;
+    }
+
     for (const std::wstring& app : {path, path + L"\\app"}) {
         std::wstring client = ClientExeIn(app);
         if (!client.empty()) {

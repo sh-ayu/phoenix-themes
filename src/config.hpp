@@ -137,6 +137,14 @@ inline std::wstring GetSunbirdHomeDir() {
     return local + L"\\DiscordPhoenix\\sunbird";
 }
 
+inline std::wstring GetSunbirdAdapterConfigPath() {
+    return GetSunbirdHomeDir() + L"\\storage\\phoenix-themes.json";
+}
+
+inline std::wstring GetSunbirdAdapterPluginPath() {
+    return GetSunbirdHomeDir() + L"\\plugins\\phoenix-themes.js";
+}
+
 inline std::wstring ResolveThemeFilePath(const std::wstring& themeName) {
     if (themeName.empty()) return {};
     if (themeName.find(L'\\') != std::wstring::npos || themeName.find(L'/') != std::wstring::npos) {
