@@ -23,6 +23,7 @@ namespace {
 // Verified against Windows SDK 10.0.26100.0 (dwrite.h / dwrite_1.h / dwrite_2.h):
 constexpr size_t kIdxCreateTextFormat = 15;
 constexpr size_t kIdxGetSystemFontFallback = 26;
+constexpr size_t kIdxMapCharacters = 3;
 
 constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmwaWindowCornerPreference = 33;
@@ -37,6 +38,10 @@ using PFN_CreateTextFormat = HRESULT(STDMETHODCALLTYPE*)(
     DWRITE_FONT_STYLE, DWRITE_FONT_STRETCH, FLOAT, WCHAR const*, IDWriteTextFormat**);
 using PFN_GetSystemFontFallback = HRESULT(STDMETHODCALLTYPE*)(
     IDWriteFactory2*, IDWriteFontFallback**);
+using PFN_MapCharacters = HRESULT(STDMETHODCALLTYPE*)(
+    IDWriteFontFallback*, IDWriteTextAnalysisSource*, UINT32, UINT32,
+    IDWriteFontCollection*, WCHAR const*, DWRITE_FONT_WEIGHT,
+    DWRITE_FONT_STYLE, DWRITE_FONT_STRETCH, UINT32*, IDWriteFont**, FLOAT*);
 using PFN_CreateProcessW = BOOL(WINAPI*)(
     LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES, BOOL, DWORD,
     LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
@@ -48,11 +53,13 @@ std::wstring g_selfExePath;
 PFN_DWriteCreateFactory g_origDWriteCreateFactory = nullptr;
 PFN_CreateTextFormat g_origCreateTextFormat = nullptr;
 PFN_GetSystemFontFallback g_origGetSystemFontFallback = nullptr;
+PFN_MapCharacters g_origMapCharacters = nullptr;
 PFN_CreateProcessW g_origCreateProcessW = nullptr;
 
 SRWLOCK g_lock = SRWLOCK_INIT;
 SRWLOCK g_fileLock = SRWLOCK_INIT;
 bool g_vtableHooked = false;
+bool g_fallbackVtableHooked = false;
 bool g_customFontAttempted = false;
 IUnknown* g_customFontFactoryId = nullptr;
 IDWriteFontFallback* g_customFallback = nullptr;
@@ -61,6 +68,8 @@ IDWriteFontCollection1* g_customFontCollection = nullptr;
 std::wstring g_customFontFamily;
 volatile LONG g_loggedFirstTextFormat = 0;
 volatile LONG g_loggedFirstWindow = 0;
+volatile LONG g_loggedMapChars = 0;
+thread_local bool t_inMapCharacters = false;
 std::unordered_set<HWND> g_layeredHwnds;
 
 phoenix_themes::Config g_cfg;
@@ -81,6 +90,58 @@ void WriteLog(const std::string& msg) {
     WriteFile(h, msg.data(), static_cast<DWORD>(msg.size()), &written, nullptr);
     WriteFile(h, "\r\n", 2, &written, nullptr);
     CloseHandle(h);
+}
+
+HRESULT STDMETHODCALLTYPE Hooked_MapCharacters(
+    IDWriteFontFallback* self, IDWriteTextAnalysisSource* analysisSource,
+    UINT32 textPosition, UINT32 textLength, IDWriteFontCollection* baseFontCollection,
+    WCHAR const* baseFamilyName, DWRITE_FONT_WEIGHT baseWeight, DWRITE_FONT_STYLE baseStyle,
+    DWRITE_FONT_STRETCH baseStretch, UINT32* mappedLength, IDWriteFont** mappedFont, FLOAT* scale) {
+
+    if (!g_origMapCharacters) return E_FAIL;
+
+    if (!t_inMapCharacters && g_cfg.font_enabled && g_cfg.font_mode == L"cjk_fallback") {
+        t_inMapCharacters = true;
+        IDWriteFontFallback* target = nullptr;
+        AcquireSRWLockShared(&g_lock);
+        if (g_customFallback) {
+            target = g_customFallback;
+            target->AddRef();
+        }
+        ReleaseSRWLockShared(&g_lock);
+
+        if (target) {
+            HRESULT hr = g_origMapCharacters(
+                target, analysisSource, textPosition, textLength, baseFontCollection,
+                baseFamilyName, baseWeight, baseStyle, baseStretch, mappedLength, mappedFont, scale);
+            target->Release();
+            if (InterlockedCompareExchange(&g_loggedMapChars, 1, 0) == 0) {
+                WriteLog("Intercepted MapCharacters via custom fallback (base=" +
+                         (baseFamilyName ? phoenix_themes::WideToUtf8(baseFamilyName) : "<null>") + ")");
+            }
+            t_inMapCharacters = false;
+            return hr;
+        }
+        t_inMapCharacters = false;
+    }
+
+    return g_origMapCharacters(
+        self, analysisSource, textPosition, textLength, baseFontCollection,
+        baseFamilyName, baseWeight, baseStyle, baseStretch, mappedLength, mappedFont, scale);
+}
+
+void HookFallbackVtableLocked(IDWriteFontFallback* fb) {
+    if (!fb || g_fallbackVtableHooked) return;
+    void** vtable = *reinterpret_cast<void***>(fb);
+    DWORD oldProt = 0;
+    if (VirtualProtect(&vtable[kIdxMapCharacters], sizeof(void*), PAGE_READWRITE, &oldProt)) {
+        g_origMapCharacters = reinterpret_cast<PFN_MapCharacters>(vtable[kIdxMapCharacters]);
+        vtable[kIdxMapCharacters] = reinterpret_cast<void*>(&Hooked_MapCharacters);
+        DWORD tmp = 0;
+        VirtualProtect(&vtable[kIdxMapCharacters], sizeof(void*), oldProt, &tmp);
+        g_fallbackVtableHooked = true;
+        WriteLog("Hooked IDWriteFontFallback::MapCharacters vtable");
+    }
 }
 
 bool ContainsInsensitive(const wchar_t* haystack, const wchar_t* needle) {
@@ -278,28 +339,59 @@ IDWriteFontFallback* GetOrCreateCustomFallback(IDWriteFactory2* factory2) {
     }
 
     static constexpr DWRITE_UNICODE_RANGE kCjkRanges[] = {
-        { 0x2E80, 0x2FDF }, { 0x3000, 0x303F }, { 0x3040, 0x309F },
-        { 0x30A0, 0x30FF }, { 0x31F0, 0x31FF }, { 0x3200, 0x33FF },
-        { 0x3400, 0x4DBF }, { 0x4E00, 0x9FFF }, { 0xF900, 0xFAFF },
-        { 0xFF00, 0xFFEF }, { 0x20000, 0x2FA1F },
+        { 0x1100, 0x11FF },   // Hangul Jamo
+        { 0x2E80, 0x2FDF },   // CJK Radicals Supplement / Kangxi Radicals
+        { 0x3000, 0x303F },   // CJK Symbols and Punctuation
+        { 0x3040, 0x309F },   // Hiragana
+        { 0x30A0, 0x30FF },   // Katakana
+        { 0x3100, 0x312F },   // Bopomofo
+        { 0x3130, 0x318F },   // Hangul Compatibility Jamo
+        { 0x31A0, 0x31BF },   // Bopomofo Extended
+        { 0x31F0, 0x31FF },   // Katakana Phonetic Extensions
+        { 0x3200, 0x33FF },   // Enclosed CJK Letters and Months / CJK Compatibility
+        { 0x3400, 0x4DBF },   // CJK Unified Ideographs Extension A
+        { 0x4E00, 0x9FFF },   // CJK Unified Ideographs
+        { 0xAC00, 0xD7AF },   // Hangul Syllables
+        { 0xF900, 0xFAFF },   // CJK Compatibility Ideographs
+        { 0xFF00, 0xFFEF },   // Halfwidth and Fullwidth Forms
+        { 0x20000, 0x2FA1F }, // CJK Extension B-F / Compatibility Supplement
     };
     const UINT32 rangeCount = static_cast<UINT32>(sizeof(kCjkRanges) / sizeof(kCjkRanges[0]));
 
+    static constexpr const WCHAR* kCjkLocales[] = {
+        L"ja-JP", L"zh-CN", L"zh-TW", L"zh-HK", L"zh-SG", L"ko-KR", nullptr
+    };
+
     if (hasCustomFile) {
         const WCHAR* customFamilies[] = { g_customFontFamily.c_str() };
-        builder->AddMapping(kCjkRanges, rangeCount, customFamilies, 1,
-                            g_customFontCollection, nullptr, nullptr, g_cfg.font_scale);
+        for (const WCHAR* loc : kCjkLocales) {
+            builder->AddMapping(kCjkRanges, rangeCount, customFamilies, 1,
+                                g_customFontCollection, loc, nullptr, g_cfg.font_scale);
+        }
     }
     if (hasCjkName) {
         const WCHAR* cjkFamilies[] = { g_cfg.cjk_font.c_str() };
-        builder->AddMapping(kCjkRanges, rangeCount, cjkFamilies, 1,
-                            nullptr, nullptr, nullptr, g_cfg.font_scale);
+        HRESULT hrLast = S_OK;
+        for (const WCHAR* loc : kCjkLocales) {
+            // Register explicit CJK locales so they beat system fallback entries, plus nullptr default.
+            HRESULT hrMap = builder->AddMapping(kCjkRanges, rangeCount, cjkFamilies, 1,
+                                                nullptr, loc, nullptr, g_cfg.font_scale);
+            if (FAILED(hrMap)) hrLast = hrMap;
+        }
+        char buf[160];
+        snprintf(buf, sizeof(buf), "Fallback AddMapping (CJK locales) hr=0x%08lX cjk=%s",
+                 static_cast<unsigned long>(hrLast),
+                 phoenix_themes::WideToUtf8(g_cfg.cjk_font).c_str());
+        WriteLog(buf);
     }
     builder->AddMappings(origFallback);
 
     IDWriteFontFallback* created = nullptr;
     HRESULT hr3 = builder->CreateFontFallback(&created);
     builder->Release();
+
+    // Hook both origFallback and created while holding g_lock (avoids deadlock and covers separate vtables).
+    HookFallbackVtableLocked(origFallback);
     origFallback->Release();
 
     if (SUCCEEDED(hr3) && created) {
@@ -308,6 +400,7 @@ IDWriteFontFallback* GetOrCreateCustomFallback(IDWriteFactory2* factory2) {
             g_customFallbackFactoryId = factoryId;
             g_customFallback->AddRef();
         }
+        HookFallbackVtableLocked(created);
         ReleaseSRWLockExclusive(&g_lock);
         return created;
     }
@@ -321,6 +414,10 @@ HRESULT STDMETHODCALLTYPE Hooked_GetSystemFontFallback(IDWriteFactory2* self, ID
     if (g_cfg.font_enabled) {
         IDWriteFontFallback* custom = GetOrCreateCustomFallback(self);
         if (custom) {
+            static volatile LONG s_loggedSysFb = 0;
+            if (InterlockedCompareExchange(&s_loggedSysFb, 1, 0) == 0) {
+                WriteLog("Returned custom fallback from GetSystemFontFallback");
+            }
             *fontFallback = custom;
             return S_OK;
         }
@@ -334,6 +431,16 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateTextFormat(
     FLOAT fontSize, WCHAR const* localeName, IDWriteTextFormat** textFormat) {
 
     WCHAR const* effectiveFamily = fontFamilyName;
+    {
+        static volatile LONG s_tfLogCount = 0;
+        LONG n = InterlockedIncrement(&s_tfLogCount);
+        if (n <= 12) {
+            WriteLog("CreateTextFormat[" + std::to_string(n) + "] family=" +
+                     (fontFamilyName ? phoenix_themes::WideToUtf8(fontFamilyName) : "<null>") +
+                     " locale=" + (localeName ? phoenix_themes::WideToUtf8(localeName) : "<null>") +
+                     " size=" + std::to_string(fontSize));
+        }
+    }
     IDWriteFontCollection* effectiveCollection = fontCollection;
     FLOAT effectiveSize = fontSize;
     std::wstring localCustomFamily;
@@ -994,6 +1101,10 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         g_selfExePath = GetModulePathDynamic(nullptr);
 
         g_cfg = phoenix_themes::LoadConfig();
+        WriteLog("Loaded in exe=" + phoenix_themes::WideToUtf8(g_selfExePath) +
+                 " font_enabled=" + (g_cfg.font_enabled ? "1" : "0") +
+                 " mode=" + phoenix_themes::WideToUtf8(g_cfg.font_mode) +
+                 " cjk=" + phoenix_themes::WideToUtf8(g_cfg.cjk_font));
         HMODULE mainMod = GetModuleHandleW(nullptr);
 
         if (g_cfg.font_enabled) {
@@ -1001,6 +1112,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
                                  reinterpret_cast<void*>(&Hooked_DWriteCreateFactory),
                                  reinterpret_cast<void**>(&g_origDWriteCreateFactory))) {
                 WriteLog("Patched IAT: dwrite.dll!DWriteCreateFactory");
+            } else {
+                WriteLog("FAILED IAT: dwrite.dll!DWriteCreateFactory");
             }
         }
 
@@ -1015,6 +1128,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
                              phoenix_d3d::GetCreateDeviceHookPtr(),
                              phoenix_d3d::GetCreateDeviceOrigSlot())) {
             WriteLog("Patched IAT: d3d11.dll!D3D11CreateDevice (Phoenix Themes GPUI engine active)");
+        } else {
+            WriteLog("FAILED IAT: d3d11.dll!D3D11CreateDevice");
         }
         PatchIatFunction(mainMod, "dxgi.dll", "CreateDXGIFactory1",
                          phoenix_d3d::GetCreateDxgiFactory1HookPtr(),
