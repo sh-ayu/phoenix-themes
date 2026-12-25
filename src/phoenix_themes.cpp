@@ -339,31 +339,48 @@ IDWriteFontFallback* GetOrCreateCustomFallback(IDWriteFactory2* factory2) {
     }
 
     static constexpr DWRITE_UNICODE_RANGE kCjkRanges[] = {
-        { 0x2E80, 0x2FDF }, { 0x3000, 0x303F }, { 0x3040, 0x309F },
-        { 0x30A0, 0x30FF }, { 0x31F0, 0x31FF }, { 0x3200, 0x33FF },
-        { 0x3400, 0x4DBF }, { 0x4E00, 0x9FFF }, { 0xF900, 0xFAFF },
-        { 0xFF00, 0xFFEF }, { 0x20000, 0x2FA1F },
+        { 0x1100, 0x11FF },   // Hangul Jamo
+        { 0x2E80, 0x2FDF },   // CJK Radicals Supplement / Kangxi Radicals
+        { 0x3000, 0x303F },   // CJK Symbols and Punctuation
+        { 0x3040, 0x309F },   // Hiragana
+        { 0x30A0, 0x30FF },   // Katakana
+        { 0x3100, 0x312F },   // Bopomofo
+        { 0x3130, 0x318F },   // Hangul Compatibility Jamo
+        { 0x31A0, 0x31BF },   // Bopomofo Extended
+        { 0x31F0, 0x31FF },   // Katakana Phonetic Extensions
+        { 0x3200, 0x33FF },   // Enclosed CJK Letters and Months / CJK Compatibility
+        { 0x3400, 0x4DBF },   // CJK Unified Ideographs Extension A
+        { 0x4E00, 0x9FFF },   // CJK Unified Ideographs
+        { 0xAC00, 0xD7AF },   // Hangul Syllables
+        { 0xF900, 0xFAFF },   // CJK Compatibility Ideographs
+        { 0xFF00, 0xFFEF },   // Halfwidth and Fullwidth Forms
+        { 0x20000, 0x2FA1F }, // CJK Extension B-F / Compatibility Supplement
     };
     const UINT32 rangeCount = static_cast<UINT32>(sizeof(kCjkRanges) / sizeof(kCjkRanges[0]));
 
+    static constexpr const WCHAR* kCjkLocales[] = {
+        L"ja-JP", L"zh-CN", L"zh-TW", L"zh-HK", L"zh-SG", L"ko-KR", nullptr
+    };
+
     if (hasCustomFile) {
         const WCHAR* customFamilies[] = { g_customFontFamily.c_str() };
-        builder->AddMapping(kCjkRanges, rangeCount, customFamilies, 1,
-                            g_customFontCollection, L"ja-JP", nullptr, g_cfg.font_scale);
-        builder->AddMapping(kCjkRanges, rangeCount, customFamilies, 1,
-                            g_customFontCollection, nullptr, nullptr, g_cfg.font_scale);
+        for (const WCHAR* loc : kCjkLocales) {
+            builder->AddMapping(kCjkRanges, rangeCount, customFamilies, 1,
+                                g_customFontCollection, loc, nullptr, g_cfg.font_scale);
+        }
     }
     if (hasCjkName) {
         const WCHAR* cjkFamilies[] = { g_cfg.cjk_font.c_str() };
-        // Add ja-JP explicitly so it beats system fallback entries for Japanese locale
-        HRESULT hrMapJa = builder->AddMapping(kCjkRanges, rangeCount, cjkFamilies, 1,
-                                              nullptr, L"ja-JP", nullptr, g_cfg.font_scale);
-        HRESULT hrMap = builder->AddMapping(kCjkRanges, rangeCount, cjkFamilies, 1,
-                                            nullptr, nullptr, nullptr, g_cfg.font_scale);
+        HRESULT hrLast = S_OK;
+        for (const WCHAR* loc : kCjkLocales) {
+            // Register explicit CJK locales so they beat system fallback entries, plus nullptr default.
+            HRESULT hrMap = builder->AddMapping(kCjkRanges, rangeCount, cjkFamilies, 1,
+                                                nullptr, loc, nullptr, g_cfg.font_scale);
+            if (FAILED(hrMap)) hrLast = hrMap;
+        }
         char buf[160];
-        snprintf(buf, sizeof(buf), "Fallback AddMapping hrJa=0x%08lX hr=0x%08lX cjk=%s",
-                 static_cast<unsigned long>(hrMapJa),
-                 static_cast<unsigned long>(hrMap),
+        snprintf(buf, sizeof(buf), "Fallback AddMapping (CJK locales) hr=0x%08lX cjk=%s",
+                 static_cast<unsigned long>(hrLast),
                  phoenix_themes::WideToUtf8(g_cfg.cjk_font).c_str());
         WriteLog(buf);
     }
